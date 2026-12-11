@@ -28,7 +28,7 @@ RAW_EXTENSIONS = {".cr2", ".cr3", ".nef", ".arw", ".dng"}
 RESULT_PREFIX = "Složeno "
 TEMP_PREFIX = ".slozit-fotky-"
 SERIES_GAP = 120  # seconds without a photo that separate two series
-THUMB = 150
+THUMB = 120
 # focus-stack announces about this many steps per photo. Its own total only
 # grows to the final number as the photos load, so the bar would jump back.
 STEPS_PER_PHOTO = 5.28
@@ -130,6 +130,7 @@ class Window(Adw.ApplicationWindow):
         self.process = None
         self.cancelled = False
         self.result = None
+        self.failure = None
         self.pool = ThreadPoolExecutor(max_workers=6)
 
         self.stack = Gtk.Stack(transition_type=Gtk.StackTransitionType.CROSSFADE)
@@ -169,7 +170,7 @@ class Window(Adw.ApplicationWindow):
         top.append(self.series_box)
 
         self.flow = Gtk.FlowBox(selection_mode=Gtk.SelectionMode.NONE, homogeneous=True,
-                                min_children_per_line=6, max_children_per_line=12, row_spacing=4, column_spacing=4,
+                                min_children_per_line=2, max_children_per_line=12, row_spacing=4, column_spacing=4,
                                 valign=Gtk.Align.START, margin_start=12, margin_end=12)
         scroll = Gtk.ScrolledWindow(child=self.flow, vexpand=True)
         self.empty = Adw.StatusPage(icon_name="image-x-generic-symbolic", vexpand=True)
@@ -357,7 +358,7 @@ class Window(Adw.ApplicationWindow):
         if generation != self.generation:
             return
         try:
-            pixbuf = GdkPixbuf.Pixbuf.new_from_file_at_scale(str(thumb.path), THUMB * 2, -1, True)
+            pixbuf = GdkPixbuf.Pixbuf.new_from_file_at_scale(str(thumb.path), 200, -1, True)
             pixbuf = pixbuf.apply_embedded_orientation() or pixbuf
         except GLib.Error:
             return
@@ -412,7 +413,7 @@ class Window(Adw.ApplicationWindow):
         fd = process.get_stdout_pipe().get_fd()
         tail, shown = b"", 0
         while chunk := os.read(fd, 4096):
-            tail = (tail + chunk)[-4000:]
+            tail = (tail + chunk)[-8000:]
             steps = re.findall(rb"\[\s*(\d+)/\s*(\d+)\]", tail)
             if steps:
                 done, total = map(int, steps[-1])
@@ -452,6 +453,12 @@ class Window(Adw.ApplicationWindow):
         if not texture:
             self.temp.unlink(missing_ok=True)
             self.stack.set_visible_child_name("photos")
+            pair = re.search(r"Task Align (\S.*?) to (\S.*?) on thread", output)
+            if pair:
+                self.fail("Některé fotky k sobě nepasují.",
+                          f"Nejde srovnat {pair[1]} a {pair[2]}. Jedna z nich asi nepatří do série, "
+                          "je moc rozmazaná nebo se foťák pohnul. Vynechte ji kliknutím a zkuste to znovu.")
+                return GLib.SOURCE_REMOVE
             lines = [x.strip() for x in re.split(r"[\r\n]+", output)
                      if x.strip() and not x.lstrip().startswith("[")]
             self.fail("Skládání se nepovedlo.",
@@ -492,6 +499,7 @@ class Window(Adw.ApplicationWindow):
         self.reload()
 
     def fail(self, title, detail):
+        self.failure = (title, detail)
         dialog = Adw.AlertDialog(heading=title, body=detail)
         dialog.add_response("ok", "OK")
         dialog.present(self)

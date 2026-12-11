@@ -1,0 +1,39 @@
+diff --git i/src/worker.cc w/src/worker.cc
+index 533dde3..50e7ea2 100644
+--- i/src/worker.cc
++++ w/src/worker.cc
+@@ -1,5 +1,7 @@
+ #include "worker.hh"
+ #include <cstdio>
++#include <cstdlib>
++#include <cstdio>
+ 
+ #ifdef USE_MALLINFO
+ #include <malloc.h>
+@@ -69,11 +71,7 @@ void Task::run(std::shared_ptr<Logger> logger)
+   }
+   catch (...)
+   {
+-    // Mark as completed anyway
+-    m_done = true;
+-    m_running = false;
+-    m_wakeup.notify_all();
+-
++    // Not marked as done, so that tasks that need this result never start.
+     throw;
+   }
+ }
+@@ -282,9 +280,10 @@ void Worker::worker(int thread_idx)
+         m_error = "Task " + task->name() + " on thread " + std::to_string(thread_idx)
+                   + " failed with exception:\n" + e.what();
+         m_logger->error("\n\n%s\n", m_error.c_str());
+-        m_failed = true;
+-        m_wakeup.notify_all();
+-        return;
++        // One failed step fails the whole job. Leaving at once keeps the other
++        // threads from crashing on the missing result.
++        std::fflush(nullptr);
++        std::_Exit(1);
+       }
+ 
+       if (m_logger->get_level() <= Logger::LOG_VERBOSE)

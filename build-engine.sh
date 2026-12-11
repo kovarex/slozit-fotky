@@ -22,7 +22,8 @@ fi
 
 [ -d focus-stack ] || git clone -q https://github.com/PetteriAimonen/focus-stack.git
 cd focus-stack
-git checkout -q $FOCUS_STACK_COMMIT
+git checkout -qf $FOCUS_STACK_COMMIT
+git apply "$here/engine-exit-on-failure.patch"
 make clean
 i=$work/ocvi
 PKG_CONFIG_PATH= make -j"$(nproc)" build/focus-stack \
