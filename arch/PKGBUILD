@@ -1,0 +1,42 @@
+# Build and install: cd arch && makepkg -si
+# From a local checkout instead of GitHub: SLOZIT_SRC="git+file://$PWD/.." makepkg -si
+pkgname=slozit-fotky
+pkgver=1.0
+pkgrel=1
+pkgdesc="Simple window that merges a focus stack into one sharp photo (focus-stack inside, Czech UI)"
+arch=(x86_64)
+url="https://github.com/kovarex/slozit-fotky"
+license=(MIT Apache-2.0)
+depends=(python python-gobject gtk4 libadwaita gdk-pixbuf2 glibc)
+makedepends=(git cmake nasm)
+options=(!debug !lto)
+# Versions match build-engine.sh.
+source=("slozit-fotky::${SLOZIT_SRC:-git+https://github.com/kovarex/slozit-fotky.git}"
+        "ocv::git+https://github.com/opencv/opencv.git#tag=4.14.0"
+        "focus-stack::git+https://github.com/PetteriAimonen/focus-stack.git#commit=0cd289e")
+sha256sums=(SKIP SKIP SKIP)
+
+pkgver() {
+  cd slozit-fotky
+  printf "1.0.r%s.g%s" "$(git rev-list --count HEAD)" "$(git rev-parse --short=7 HEAD)"
+}
+
+build() {
+  # Its own flags: OpenCV and focus-stack are linked in statically, and Arch's
+  # hardening flags only slow the build down here.
+  unset CFLAGS CXXFLAGS LDFLAGS
+  "$srcdir/slozit-fotky/build-engine.sh" "$srcdir"
+}
+
+package() {
+  cd slozit-fotky
+  install -Dm755 slozit-fotky.py "$pkgdir/usr/lib/slozit-fotky/slozit-fotky.py"
+  install -Dm755 engine/focus-stack "$pkgdir/usr/lib/slozit-fotky/engine/focus-stack"
+  install -d "$pkgdir/usr/bin"
+  ln -s /usr/lib/slozit-fotky/slozit-fotky.py "$pkgdir/usr/bin/slozit-fotky"
+  install -Dm644 share/com.kovarex.SlozitFotky.desktop -t "$pkgdir/usr/share/applications"
+  install -Dm644 share/com.kovarex.SlozitFotky.svg -t "$pkgdir/usr/share/icons/hicolor/scalable/apps"
+  install -Dm644 LICENSE -t "$pkgdir/usr/share/licenses/$pkgname"
+  install -Dm644 "$srcdir/focus-stack/LICENSE.md" "$pkgdir/usr/share/licenses/$pkgname/focus-stack-LICENSE.md"
+  install -Dm644 "$srcdir/ocv/LICENSE" "$pkgdir/usr/share/licenses/$pkgname/opencv-LICENSE"
+}

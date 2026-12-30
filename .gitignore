@@ -1,2 +1,4 @@
 engine/
 __pycache__/
+arch/*/
+arch/*.pkg.tar.*

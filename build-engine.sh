@@ -2,6 +2,8 @@
 # Builds the focus-stack engine with OpenCV linked in statically, so that system
 # updates of OpenCV can never break it. The result goes to ./engine/focus-stack.
 # Needs: base-devel, cmake, git, nasm (without nasm JPEG loading is slower).
+# Usage: build-engine.sh [WORK_DIR]. Sources already in WORK_DIR (ocv/, focus-stack/)
+# are used as they are; the Arch package hands them over this way.
 set -euo pipefail
 OPENCV_TAG=4.14.0
 FOCUS_STACK_COMMIT=0cd289e
@@ -23,6 +25,7 @@ fi
 [ -d focus-stack ] || git clone -q https://github.com/PetteriAimonen/focus-stack.git
 cd focus-stack
 git checkout -qf $FOCUS_STACK_COMMIT
+git clean -qfdx
 git apply "$here/engine-exit-on-failure.patch"
 make clean
 i=$work/ocvi

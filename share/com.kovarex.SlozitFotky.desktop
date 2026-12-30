@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Složit fotky
+Name[en]=Focus Stack
+Comment=Složí sérii fotek s různým zaostřením do jedné ostré
+Comment[en]=Merge photos focused at different depths into one sharp photo
+Exec=slozit-fotky %F
+Icon=com.kovarex.SlozitFotky
+Categories=Graphics;Photography;
+Keywords=slozit;skládání;skladani;fotky;helicon;focus;stack;ostření;
+StartupNotify=true
