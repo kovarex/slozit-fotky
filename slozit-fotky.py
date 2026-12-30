@@ -120,12 +120,28 @@ def photos_text(n):
     return f"{n} {'fotka' if n == 1 else 'fotky' if 2 <= n <= 4 else 'fotek'}"
 
 
-def result_path(folder):
-    base = RESULT_PREFIX + time.strftime("%Y-%m-%d %H-%M-%S")
+def photos_range(photos):
+    return f"{photos[0].stem} až {photos[-1].stem}"
+
+
+def result_path(folder, note=""):
+    base = RESULT_PREFIX + time.strftime("%Y-%m-%d %H-%M-%S") + note
     path, n = folder / f"{base}.jpg", 2
     while path.exists():
         path, n = folder / f"{base} ({n}).jpg", n + 1
     return path
+
+
+class Batch:
+    """Stacking of all series, one after another."""
+
+    def __init__(self, jobs):
+        self.jobs = jobs  # lists of photos
+        self.current = 0
+        self.total = sum(map(len, jobs))
+        self.before = 0  # photos in the series already gone through
+        self.results = []
+        self.failed = []  # (photos, reason)
 
 
 class Thumb(Gtk.FlowBoxChild):
@@ -180,6 +196,7 @@ class Window(Adw.ApplicationWindow):
         self.cancelled = False
         self.result = None
         self.failure = None
+        self.batch = None  # set while all series are being stacked
         self.pool = ThreadPoolExecutor(max_workers=min(12, os.cpu_count() or 4))
 
         self.stack = Gtk.Stack(transition_type=Gtk.StackTransitionType.CROSSFADE)
@@ -230,10 +247,15 @@ class Window(Adw.ApplicationWindow):
         self.start_button = Gtk.Button(css_classes=["suggested-action", "pill", "big"],
                                        halign=Gtk.Align.CENTER)
         self.start_button.connect("clicked", self.start)
+        self.all_button = Gtk.Button(css_classes=["pill", "big"], visible=False)
+        self.all_button.connect("clicked", self.start_all)
+        buttons = Gtk.Box(spacing=12, halign=Gtk.Align.CENTER)
+        buttons.append(self.start_button)
+        buttons.append(self.all_button)
         self.hint = Gtk.Label(css_classes=["dim-label"], wrap=True, justify=Gtk.Justification.CENTER)
         bottom = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8,
                          margin_top=12, margin_bottom=16)
-        bottom.append(self.start_button)
+        bottom.append(buttons)
         bottom.append(self.hint)
 
         page = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
@@ -257,7 +279,15 @@ class Window(Adw.ApplicationWindow):
     def _result_page(self):
         self.result_picture = Gtk.Picture(content_fit=Gtk.ContentFit.CONTAIN, vexpand=True,
                                           margin_start=16, margin_end=16, margin_top=8)
-        self.result_label = Gtk.Label(wrap=True, css_classes=["dim-label"])
+        self.result_grid = Gtk.FlowBox(selection_mode=Gtk.SelectionMode.NONE, homogeneous=True,
+                                       min_children_per_line=2, max_children_per_line=6,
+                                       row_spacing=8, column_spacing=8, valign=Gtk.Align.START,
+                                       margin_start=16, margin_end=16, margin_top=8)
+        self.result_area = Gtk.Stack(vexpand=True)
+        self.result_area.add_named(self.result_picture, "one")
+        self.result_area.add_named(Gtk.ScrolledWindow(child=self.result_grid), "all")
+        self.result_label = Gtk.Label(wrap=True, css_classes=["dim-label"],
+                                      justify=Gtk.Justification.CENTER)
         buttons = Gtk.Box(spacing=12, halign=Gtk.Align.CENTER)
         for label, action, style in (
                 ("Otevřít fotku", lambda *_: self.launch(folder=False), ["pill", "suggested-action"]),
@@ -266,8 +296,9 @@ class Window(Adw.ApplicationWindow):
             b = Gtk.Button(label=label, css_classes=style)
             b.connect("clicked", action)
             buttons.append(b)
+        self.open_button = buttons.get_first_child()
         page = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12, margin_bottom=16)
-        for w in (self.result_picture, self.result_label, buttons):
+        for w in (self.result_area, self.result_label, buttons):
             page.append(w)
         return page
 
@@ -380,6 +411,7 @@ class Window(Adw.ApplicationWindow):
             self.empty.set_title("Porovnávám fotky…")
             self.empty.set_description("Podle obsahu se rozdělí do sérií.")
             self.series_box.set_visible(False)
+            self.all_button.set_visible(False)
             self.update_button()
         for p in new:
             self.pool.submit(self._compare, p, photos, self.comparing)
@@ -420,6 +452,9 @@ class Window(Adw.ApplicationWindow):
     def show_photos(self, photos):
         looks = {p: self.looks[p][1] for p in photos if p in self.looks}
         cut = [] if self.dropped else split_series(photos, looks)
+        self.stackable = [p for p, _, _ in cut if len(p) > 1]
+        self.all_button.set_label(f"Složit všechny série ({len(self.stackable)})")
+        self.all_button.set_visible(len(self.stackable) > 1)
         self.series = [(series_label(t, m, len(p)), p) for p, t, m in reversed(cut)]
         if len(self.series) != 1:
             everything = (f"Všechno – {photos_text(len(photos))}", photos)
@@ -499,16 +534,47 @@ class Window(Adw.ApplicationWindow):
     # Stacking
 
     def start(self, *_):
-        photos = self.chosen()
+        self.started = time.monotonic()
+        problem = self._run(self.chosen())
+        if problem:
+            self.fail(*problem)
+
+    def start_all(self, *_):
+        self.batch = Batch(self.stackable)
+        self.cancelled = False
+        self.started = time.monotonic()
+        self._next_series()
+
+    def _next_series(self):
+        """Starts the first series left that can be stacked, or shows the results."""
+        batch = self.batch
+        while batch.current < len(batch.jobs):
+            photos = batch.jobs[batch.current]
+            problem = self._run(photos)
+            if not problem:
+                return
+            self._series_done(problem[0])
+        self._batch_finished()
+
+    def _series_done(self, problem=None):
+        batch = self.batch
+        photos = batch.jobs[batch.current]
+        if problem:
+            batch.failed.append((photos, problem))
+        batch.before += len(photos)
+        batch.current += 1
+
+    def _run(self, photos):
+        """Starts the engine. Returns (title, detail) of a problem, if there is one."""
         sizes = set()
         for p in photos:
             info = GdkPixbuf.Pixbuf.get_file_info(str(p))
             if info[0] is None:
-                return self.fail(f"Fotku {p.name} nejde přečíst.", "Vynechte ji kliknutím a zkuste to znovu.")
+                return f"Fotku {p.name} nejde přečíst.", "Vynechte ji kliknutím a zkuste to znovu."
             sizes.add((info.width, info.height))
         if len(sizes) > 1:
-            return self.fail("Fotky nemají stejnou velikost.",
-                             "Skládat jde jen fotky z jedné série, stejně velké a stejně otočené.")
+            return ("Fotky nemají stejnou velikost.",
+                    "Skládat jde jen fotky z jedné série, stejně velké a stejně otočené.")
         self.cancelled = False
         self.temp = self.folder / f"{TEMP_PREFIX}{os.getpid()}.jpg"
         try:
@@ -517,13 +583,16 @@ class Window(Adw.ApplicationWindow):
                  *map(str, photos)],
                 Gio.SubprocessFlags.STDOUT_PIPE | Gio.SubprocessFlags.STDERR_MERGE)
         except GLib.Error as e:
-            return self.fail("Skládání nejde spustit.", e.message)
+            return "Skládání nejde spustit.", e.message
         self.folder_button.set_sensitive(False)
-        self.progress_title.set_label(f"Skládám {photos_text(len(photos))}…")
-        self.bar.set_fraction(0)
-        self.bar.set_text("0 %")
-        self.started = time.monotonic()
-        self.progress_note.set_label("")
+        if self.batch:
+            self.progress_title.set_label(
+                f"Skládám sérii {self.batch.current + 1} z {len(self.batch.jobs)}…")
+        else:
+            self.progress_title.set_label(f"Skládám {photos_text(len(photos))}…")
+        if not self.batch or not self.batch.current:
+            self.progress_note.set_label("")
+        self._show_progress(0)
         self.stack.set_visible_child_name("progress")
         threading.Thread(target=self._follow, daemon=True,
                          args=(self.process, len(photos) * STEPS_PER_PHOTO)).start()
@@ -544,6 +613,9 @@ class Window(Adw.ApplicationWindow):
         GLib.idle_add(self._finished, ok, tail.decode(errors="replace"))
 
     def _show_progress(self, fraction):
+        if self.batch and self.batch.current < len(self.batch.jobs):
+            now = len(self.batch.jobs[self.batch.current])
+            fraction = (self.batch.before + fraction * now) / self.batch.total
         self.bar.set_fraction(fraction)
         self.bar.set_text(f"{fraction * 100:.0f} %")
         elapsed = time.monotonic() - self.started
@@ -558,42 +630,99 @@ class Window(Adw.ApplicationWindow):
     def _finished(self, ok, output):
         self.process = None
         self.folder_button.set_sensitive(True)
+        batch = self.batch
         if self.cancelled:
             self.temp.unlink(missing_ok=True)
-            self.stack.set_visible_child_name("photos")
+            if batch and batch.results:
+                self._batch_finished()
+            else:
+                self.batch = None
+                self.stack.set_visible_child_name("photos")
             return GLib.SOURCE_REMOVE
         texture = None
         try:
             if ok:
-                texture = Gdk.Texture.new_from_filename(str(self.temp))
-                final = result_path(self.folder)
+                if batch:  # many are shown at once, so only small ones
+                    texture = Look(self.temp).texture
+                    final = result_path(self.folder, " – " + photos_range(batch.jobs[batch.current]))
+                else:
+                    texture = Gdk.Texture.new_from_filename(str(self.temp))
+                    final = result_path(self.folder)
+                if not texture:
+                    raise OSError("the result can't be read")
                 self.temp.rename(final)
         except (GLib.Error, OSError) as e:
             texture, output = None, f"{output}\n{e}"
         if not texture:
             self.temp.unlink(missing_ok=True)
-            self.stack.set_visible_child_name("photos")
-            pair = re.search(r"Task Align (\S.*?) to (\S.*?) on thread", output)
-            if pair:
-                self.fail("Některé fotky k sobě nepasují.",
-                          f"Nejde srovnat {pair[1]} a {pair[2]}. Jedna z nich asi nepatří do série, "
-                          "je moc rozmazaná nebo se foťák pohnul. Vynechte ji kliknutím a zkuste to znovu.")
-                return GLib.SOURCE_REMOVE
-            lines = [x.strip() for x in re.split(r"[\r\n]+", output)
-                     if x.strip() and not x.lstrip().startswith("[")]
-            self.fail("Skládání se nepovedlo.",
-                      "\n".join(lines[-4:]) or "Program skončil s chybou. Je na disku dost místa?")
+            problem = self._explain(output)
+            if batch:
+                self._series_done(problem[0])
+                self._next_series()
+            else:
+                self.stack.set_visible_child_name("photos")
+                self.fail(*problem)
             return GLib.SOURCE_REMOVE
         self.result = final
+        if batch:
+            batch.results.append((final, texture, photos_range(batch.jobs[batch.current])))
+            self._series_done()
+            self._next_series()
+            return GLib.SOURCE_REMOVE
+        self.result_area.set_visible_child_name("one")
+        self.open_button.set_visible(True)
         self.result_picture.set_paintable(texture)
         self.result_label.set_label(f"Hotovo. Uloženo jako „{final.name}“ ve složce "
                                     f"{str(self.folder).replace(str(Path.home()), '~', 1)}")
         self.stack.set_visible_child_name("result")
-        if not self.is_active():
-            note = Gio.Notification.new("Fotka je složená")
-            note.set_body(final.name)
-            self.get_application().send_notification("hotovo", note)
+        self._notify("Fotka je složená", final.name)
         return GLib.SOURCE_REMOVE
+
+    def _batch_finished(self):
+        batch, self.batch = self.batch, None
+        text = (f"{'Zrušeno' if self.cancelled else 'Hotovo'}. Složené série: {len(batch.results)} "
+                f"z {len(batch.jobs)}")
+        if batch.results:
+            text += f", uloženo ve složce {str(self.folder).replace(str(Path.home()), '~', 1)}"
+        for photos, problem in batch.failed:
+            text += f"\nNepovedlo se {photos_range(photos)}: {problem}"
+        if not batch.results:
+            self.stack.set_visible_child_name("photos")
+            self.fail("Žádnou sérii se nepovedlo složit.", text)
+            return
+        self.result_grid.remove_all()
+        for path, texture, name in batch.results:
+            box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
+            box.append(Gtk.Picture(paintable=texture, content_fit=Gtk.ContentFit.CONTAIN,
+                                   width_request=200, height_request=140))
+            box.append(Gtk.Label(label=name, ellipsize=3, css_classes=["dim-label"]))
+            b = Gtk.Button(child=box, css_classes=["flat"], tooltip_text=path.name)
+            b.connect("clicked", lambda _b, p=path: self.launch(folder=False, path=p))
+            self.result_grid.append(b)
+        self.result_area.set_visible_child_name("all")
+        self.open_button.set_visible(False)
+        self.result_label.set_label(text)
+        self.stack.set_visible_child_name("result")
+        if not self.cancelled:
+            self._notify("Série jsou složené", f"{len(batch.results)} z {len(batch.jobs)}")
+
+    def _notify(self, title, body):
+        if not self.is_active():
+            note = Gio.Notification.new(title)
+            note.set_body(body)
+            self.get_application().send_notification("hotovo", note)
+
+    def _explain(self, output):
+        """(title, detail) for the engine's error output."""
+        pair = re.search(r"Task Align (\S.*?) to (\S.*?) on thread", output)
+        if pair:
+            return ("Některé fotky k sobě nepasují.",
+                    f"Nejde srovnat {pair[1]} a {pair[2]}. Jedna z nich asi nepatří do série, "
+                    "je moc rozmazaná nebo se foťák pohnul. Vynechte ji kliknutím a zkuste to znovu.")
+        lines = [x.strip() for x in re.split(r"[\r\n]+", output)
+                 if x.strip() and not x.lstrip().startswith("[")]
+        return ("Skládání se nepovedlo.",
+                "\n".join(lines[-4:]) or "Program skončil s chybou. Je na disku dost místa?")
 
     def cancel(self, *_):
         if self.process:
@@ -611,8 +740,8 @@ class Window(Adw.ApplicationWindow):
 
     # Result
 
-    def launch(self, folder):
-        launcher = Gtk.FileLauncher.new(Gio.File.new_for_path(str(self.result)))
+    def launch(self, folder, path=None):
+        launcher = Gtk.FileLauncher.new(Gio.File.new_for_path(str(path or self.result)))
         (launcher.open_containing_folder if folder else launcher.launch)(self, None, None)
 
     def back_to_photos(self, *_):

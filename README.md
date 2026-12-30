@@ -17,6 +17,9 @@ The window is in Czech.
    photo and this one. New photos from the camera appear by themselves.
 3. **Složit** merges them. The result is saved next to the photos as
    `Složeno <date> <time>.jpg` and shown; the originals are never changed.
+   **Složit všechny série** goes through the whole folder and makes one photo from each
+   series, named after its first and last photo. A series that fails is skipped and
+   listed at the end.
 
 It reads JPG, PNG and TIFF (not RAW). When a photo doesn't match the others (wrong
 series, camera moved), it says which two photos couldn't be aligned.
