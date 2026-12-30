@@ -1,13 +1,19 @@
 """Drives the real window through a whole job. Run it inside a (headless)
-Wayland session, see tests/run.sh:  drive.py PHOTO_FOLDER SCREENSHOT_DIR"""
+Wayland session, see tests/run.sh:  drive.py PHOTO_FOLDER SCREENSHOT_DIR [clicks|job]"""
 import importlib.util
+import os
 import shutil
+import socket
+import struct
 import subprocess
 import sys
 import time
 from pathlib import Path
 
-from gi.repository import GLib
+import gi
+
+gi.require_version("Graphene", "1.0")
+from gi.repository import GLib, Graphene  # noqa: E402
 
 root = Path(__file__).resolve().parent.parent
 spec = importlib.util.spec_from_file_location("app", root / "slozit-fotky.py")
@@ -42,15 +48,99 @@ def until(cond, limit):
     yield 400
 
 
-def scenario(a):
+def plug_in_mouse():
+    """A headless session has no mouse, so the compositor's cursor commands would
+    reach no window. This adds a virtual one, which lasts as long as the socket."""
+    s = socket.socket(socket.AF_UNIX)
+    s.connect(os.path.join(os.environ["XDG_RUNTIME_DIR"], os.environ["WAYLAND_DISPLAY"]))
+    s.settimeout(5)
+
+    def send(obj, opcode, body):
+        s.sendall(struct.pack("=IHH", obj, opcode, 8 + len(body)) + body)
+
+    def read(n):
+        data = b""
+        while len(data) < n:
+            part = s.recv(n - len(data))
+            if not part:
+                raise OSError("the compositor hung up")
+            data += part
+        return data
+
+    send(1, 1, struct.pack("=I", 2))  # wl_display.get_registry
+    send(1, 0, struct.pack("=I", 3))  # wl_display.sync
+    want = b"zwlr_virtual_pointer_manager_v1"
+    name, obj = None, 0
+    while obj != 3:
+        obj, opcode, size = struct.unpack("=IHH", read(8))
+        body = read(size - 8)
+        if obj == 2 and opcode == 0 and body[8:].startswith(want + b"\0"):
+            name = struct.unpack("=I", body[:4])[0]
+    text = want + b"\0"
+    send(2, 0, struct.pack("=II", name, len(text)) + text.ljust((len(text) + 3) // 4 * 4, b"\0")
+         + struct.pack("=II", 1, 4))  # wl_registry.bind
+    send(4, 0, struct.pack("=II", 0, 5))  # create_virtual_pointer
+    return s
+
+
+def click(w, thumb, shift=False):
+    """A real mouse click, through the compositor. The window fills the output."""
+    ok, at = thumb.button.compute_point(w, Graphene.Point().init(50, 50))
+    # Where the surface begins within the window (shadows)
+    dx, dy = w.get_surface_transform()
+    moves = [f"seat - cursor set {round(at.x + dx)} {round(at.y + dy)}",
+             "seat - cursor press button1", "seat - cursor release button1"]
+    held = subprocess.Popen(["wtype", "-M", "shift", "-s", "700", "-m", "shift"]) if shift else None
+    yield 300
+    for move in moves:
+        subprocess.run(["swaymsg", move], stdout=subprocess.DEVNULL)
+        yield 50
+    yield 600
+    if held:
+        held.wait()
+
+
+def clicks(a):
+    """Choosing photos with the mouse and Shift."""
+    mouse = plug_in_mouse()
+    yield 4000
+    w = a.get_active_window()
+
+    def chosen():
+        return [i for i, t in enumerate(w.thumbs) if t.button.get_active()]
+
+    check("nothing is chosen at first", chosen() == [] and not w.start_button.get_sensitive())
+    shot("1a-start")
+    yield from click(w, w.thumbs[1], shift=True)
+    check("Shift+click with nothing clicked before is a click", chosen() == [1])
+    yield from click(w, w.thumbs[1])
+    check("another click leaves the photo out", chosen() == [])
+    yield from click(w, w.thumbs[2])
+    yield from click(w, w.thumbs[12], shift=True)
+    check("Shift+click adds everything between", chosen() == list(range(2, 13)))
+    shot("1b-shift")
+    yield from click(w, w.thumbs[10])
+    yield from click(w, w.thumbs[4], shift=True)
+    check("and leaves it out, also backwards", chosen() == [2, 3, 11, 12])
+    yield from click(w, w.thumbs[6])
+    check("a click after that changes one photo", chosen() == [2, 3, 6, 11, 12])
+    w.set_many(w.thumbs, False)
+    w.last_clicked = None
+    mouse.close()
+
+
+def job(a):
+    """A whole job, from the photos to the result."""
     yield 4000
     w = a.get_active_window()
     page = w.stack.get_visible_child_name
     total = len(w.thumbs)
     one = w.thumbs[1].path
+    w.set_many(w.thumbs, True)
     check("photos found", total > 2 and w.start_button.get_sensitive())
     shot("1-photos")
 
+    out = w.thumbs[0].path
     w.thumbs[0].button.emit("clicked")
     yield 300
     check("a click leaves a photo out", len(w.chosen()) == total - 1)
@@ -59,7 +149,8 @@ def scenario(a):
     shutil.copy(w.thumbs[1].path, new)
     yield 3000
     check("a new photo appears by itself", any(t.path == new for t in w.thumbs))
-    check("the left out photo stays out", w.thumbs[0].path not in w.chosen())
+    check("and is not chosen, the others stay", new not in w.chosen() and len(w.chosen()) == total - 1)
+    check("the left out photo stays out", out in [t.path for t in w.thumbs] and out not in w.chosen())
     new.unlink()
     yield 3000
     check("a deleted photo goes away", len(w.thumbs) == total)
@@ -88,6 +179,7 @@ def scenario(a):
     yield 3000
     w.open_photos([one, bad])
     yield 500
+    check("dropped photos are chosen", len(w.chosen()) == 2)
     w.start_button.emit("clicked")
     yield 800
     check("a broken photo is refused", w.process is None and page() == "photos")
@@ -110,6 +202,8 @@ def scenario(a):
 
     w.open_folder(folder)
     yield 1500
+    check("nothing is chosen in a folder opened again", w.chosen() == [])
+    w.set_many(w.thumbs, True)
     w.start_button.emit("clicked")
     yield 2500
     w.close()
@@ -122,7 +216,9 @@ def main():
     # Never reaches an already open window of the real app.
     a.set_flags(a.get_flags() | app.Gio.ApplicationFlags.NON_UNIQUE)
     a.hold()
-    steps = scenario(a)
+    only = sys.argv[3:]
+    steps = (wait for part in (clicks, job) if not only or part.__name__ in only
+             for wait in part(a))
 
     def step():
         try:

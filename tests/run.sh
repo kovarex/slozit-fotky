@@ -1,5 +1,5 @@
 #!/bin/bash
-# Usage: tests/run.sh PHOTO_FOLDER. Works on a copy, in an invisible sway session.
+# Usage: tests/run.sh PHOTO_FOLDER [clicks|job]; both parts without the second one. Works on a copy, in an invisible sway session.
 # D-Bus starts inside sway and can't start any services: portal helpers would crash
 # when the session ends, and the desktop would report it.
 set -euo pipefail
@@ -7,7 +7,7 @@ here=$(cd "$(dirname "$0")" && pwd)
 t=${TMPDIR:-/tmp}/slozit-fotky-test; rm -rf "$t"; mkdir -p "$t/state/slozit-fotky" "$t/shots"
 cp -r "$1" "$t/photos"; echo "$t/photos" > "$t/state/slozit-fotky/folder"
 cat > "$t/inner.sh" <<I
-GDK_DEBUG=no-portals GTK_A11Y=none XDG_STATE_HOME=$t/state /usr/bin/python3 -W ignore $here/drive.py $t/photos $t/shots > $t/log 2>&1; echo \$? > $t/rc; swaymsg exit
+GDK_DEBUG=no-portals GTK_A11Y=none XDG_STATE_HOME=$t/state /usr/bin/python3 -W ignore $here/drive.py $t/photos $t/shots ${2:-} > $t/log 2>&1; echo \$? > $t/rc; swaymsg exit
 I
 cat > "$t/bus.conf" <<I
 <!DOCTYPE busconfig PUBLIC "-//freedesktop//DTD D-Bus Bus Configuration 1.0//EN" "http://www.freedesktop.org/standards/dbus/1.0/busconfig.dtd">
