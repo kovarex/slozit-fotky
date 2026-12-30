@@ -11,8 +11,9 @@ The window is in Czech.
    saves tethered shots), or the folder used last. **Vybrat složku…** picks another
    one; photos or a folder can also be dropped on the window.
 2. A folder is split into series wherever nothing was shot for 2 minutes, and the
-   newest series is preselected. A click on a photo leaves it out. New photos from
-   the camera appear by themselves.
+   newest series is preselected. A click on a photo leaves it out, another click
+   takes it back. Shift+click does the same to everything between the last clicked
+   photo and this one. New photos from the camera appear by themselves.
 3. **Složit** merges them. The result is saved next to the photos as
    `Složeno <date> <time>.jpg` and shown; the originals are never changed.
 
@@ -58,7 +59,7 @@ This installs into `~/.local` for the current user only, no root needed.
   It applies `engine-exit-on-failure.patch`, which makes focus-stack exit with an
   error instead of crashing when one image can't be aligned.
 - `tests/run.sh FOLDER` drives the real window in an invisible sway session, on a
-  copy of the folder (needs sway, grim and a stack of at least ~50 photos, so that a
+  copy of the folder (needs sway, grim, wtype and a stack of at least ~50 photos, so that a
   job runs long enough to be cancelled).
 
 ## License

@@ -96,7 +96,7 @@ def result_path(folder):
 class Thumb(Gtk.FlowBoxChild):
     """A photo that a click adds to or leaves out of the stack."""
 
-    def __init__(self, path, on_toggle):
+    def __init__(self, path, on_toggle, on_click, on_shift_click):
         super().__init__(focusable=False)
         self.path = path
         self.picture = Gtk.Picture(content_fit=Gtk.ContentFit.COVER,
@@ -109,7 +109,16 @@ class Thumb(Gtk.FlowBoxChild):
         self.button = Gtk.ToggleButton(child=overlay, active=True, tooltip_text=path.name,
                                        css_classes=["thumb", "flat"], overflow=Gtk.Overflow.HIDDEN)
         self.button.connect("toggled", self._toggled, on_toggle)
+        self.button.connect("clicked", lambda *_: on_click(self))
+        # Outside the button, so that claiming the press keeps it from the button.
+        press = Gtk.GestureClick(propagation_phase=Gtk.PropagationPhase.CAPTURE)
+        press.connect("pressed", self._pressed, on_shift_click)
+        self.add_controller(press)
         self.set_child(self.button)
+
+    def _pressed(self, press, _n, _x, _y, on_shift_click):
+        if press.get_current_event_state() & Gdk.ModifierType.SHIFT_MASK and on_shift_click(self):
+            press.set_state(Gtk.EventSequenceState.CLAIMED)
 
     def _toggled(self, button, on_toggle):
         self.check.set_visible(button.get_active())
@@ -124,6 +133,8 @@ class Window(Adw.ApplicationWindow):
         self.dropped = None  # photos dropped one by one, instead of a folder
         self.series = []
         self.thumbs = []
+        self.last_clicked = None  # path of the photo a Shift+click continues from
+        self.toggling_many = False
         self.monitor = None
         self.reload_id = 0
         self.generation = 0
@@ -336,12 +347,11 @@ class Window(Adw.ApplicationWindow):
         # A photo left out by hand stays out when new ones arrive.
         left_out = {t.path for t in self.thumbs if not t.button.get_active()}
         self.flow.remove_all()
-        self.thumbs = [Thumb(p, self.update_button) for p in photos]
+        self.thumbs = [Thumb(p, self.update_button, self.on_click, self.on_shift_click) for p in photos]
         for thumb in self.thumbs:
             self.flow.append(thumb)
-            if thumb.path in left_out:
-                thumb.button.set_active(False)
             self.pool.submit(self._load_thumb, thumb, self.generation)
+        self.set_many([t for t in self.thumbs if t.path in left_out], False)
         if photos:
             self.photo_area.set_visible_child_name("grid")
         else:
@@ -364,15 +374,40 @@ class Window(Adw.ApplicationWindow):
             return
         GLib.idle_add(lambda: thumb.picture.set_paintable(Gdk.Texture.new_for_pixbuf(pixbuf)) and False)
 
+    def on_click(self, thumb):
+        self.last_clicked = thumb.path
+
+    def on_shift_click(self, thumb):
+        """Gives everything from the last clicked photo to this one the state of
+        the former. False when there is nothing to continue from."""
+        paths = [t.path for t in self.thumbs]
+        if self.last_clicked not in paths:
+            return False  # an ordinary click then
+        first, last = paths.index(self.last_clicked), paths.index(thumb.path)
+        self.set_many(self.thumbs[min(first, last):max(first, last) + 1],
+                      self.thumbs[first].button.get_active())
+        return True
+
+    def set_many(self, thumbs, active):
+        # Counting the chosen photos after each one would be slow with hundreds.
+        self.toggling_many = True
+        for thumb in thumbs:
+            thumb.button.set_active(active)
+        self.toggling_many = False
+        self.update_button()
+
     def chosen(self):
         return [t.path for t in self.thumbs if t.button.get_active()]
 
     def update_button(self):
+        if self.toggling_many:
+            return
         n = len(self.chosen())
         self.start_button.set_label(f"Složit {photos_text(n)}" if n > 1 else "Složit")
         self.start_button.set_sensitive(n > 1)
         if n > 1:
-            self.hint.set_label("Kliknutím na fotku ji vynecháte.")
+            self.hint.set_label("Kliknutím na fotku ji vynecháte. Další kliknutí se Shiftem "
+                                "udělá totéž se všemi fotkami mezi nimi.")
         else:
             self.hint.set_label("Ke složení jsou potřeba aspoň dvě fotky." if self.thumbs else "")
 
