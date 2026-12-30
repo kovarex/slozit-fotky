@@ -106,23 +106,25 @@ def clicks(a):
     yield 4000
     w = a.get_active_window()
 
-    def left_out():
-        return [i for i, t in enumerate(w.thumbs) if not t.button.get_active()]
+    def chosen():
+        return [i for i, t in enumerate(w.thumbs) if t.button.get_active()]
 
+    check("nothing is chosen at first", chosen() == [] and not w.start_button.get_sensitive())
+    shot("1a-start")
     yield from click(w, w.thumbs[1], shift=True)
-    check("Shift+click with nothing clicked before is a click", left_out() == [1])
+    check("Shift+click with nothing clicked before is a click", chosen() == [1])
     yield from click(w, w.thumbs[1])
-    check("a click takes a photo back", left_out() == [])
+    check("another click leaves the photo out", chosen() == [])
     yield from click(w, w.thumbs[2])
     yield from click(w, w.thumbs[12], shift=True)
-    check("Shift+click leaves out everything between", left_out() == list(range(2, 13)))
+    check("Shift+click adds everything between", chosen() == list(range(2, 13)))
     shot("1b-shift")
     yield from click(w, w.thumbs[10])
     yield from click(w, w.thumbs[4], shift=True)
-    check("and takes it back, also backwards", left_out() == [2, 3, 11, 12])
+    check("and leaves it out, also backwards", chosen() == [2, 3, 11, 12])
     yield from click(w, w.thumbs[6])
-    check("a click after that changes one photo", left_out() == [2, 3, 6, 11, 12])
-    w.set_many(w.thumbs, True)
+    check("a click after that changes one photo", chosen() == [2, 3, 6, 11, 12])
+    w.set_many(w.thumbs, False)
     w.last_clicked = None
     mouse.close()
 
@@ -134,6 +136,7 @@ def job(a):
     page = w.stack.get_visible_child_name
     total = len(w.thumbs)
     one = w.thumbs[1].path
+    w.set_many(w.thumbs, True)
     check("photos found", total > 2 and w.start_button.get_sensitive())
     shot("1-photos")
 
@@ -146,6 +149,7 @@ def job(a):
     shutil.copy(w.thumbs[1].path, new)
     yield 3000
     check("a new photo appears by itself", any(t.path == new for t in w.thumbs))
+    check("and is not chosen, the others stay", new not in w.chosen() and len(w.chosen()) == total - 1)
     check("the left out photo stays out", out in [t.path for t in w.thumbs] and out not in w.chosen())
     new.unlink()
     yield 3000
@@ -175,6 +179,7 @@ def job(a):
     yield 3000
     w.open_photos([one, bad])
     yield 500
+    check("dropped photos are chosen", len(w.chosen()) == 2)
     w.start_button.emit("clicked")
     yield 800
     check("a broken photo is refused", w.process is None and page() == "photos")
@@ -197,6 +202,8 @@ def job(a):
 
     w.open_folder(folder)
     yield 1500
+    check("nothing is chosen in a folder opened again", w.chosen() == [])
+    w.set_many(w.thumbs, True)
     w.start_button.emit("clicked")
     yield 2500
     w.close()

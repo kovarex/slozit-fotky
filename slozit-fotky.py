@@ -103,10 +103,10 @@ class Thumb(Gtk.FlowBoxChild):
                                    width_request=THUMB, height_request=130)
         self.check = Gtk.Image(icon_name="object-select-symbolic", halign=Gtk.Align.END,
                                valign=Gtk.Align.START, margin_top=6, margin_end=6,
-                               css_classes=["thumb-check"])
+                               css_classes=["thumb-check"], visible=False)
         overlay = Gtk.Overlay(child=self.picture)
         overlay.add_overlay(self.check)
-        self.button = Gtk.ToggleButton(child=overlay, active=True, tooltip_text=path.name,
+        self.button = Gtk.ToggleButton(child=overlay, tooltip_text=path.name,
                                        css_classes=["thumb", "flat"], overflow=Gtk.Overflow.HIDDEN)
         self.button.connect("toggled", self._toggled, on_toggle)
         self.button.connect("clicked", lambda *_: on_click(self))
@@ -274,6 +274,7 @@ class Window(Adw.ApplicationWindow):
 
     def open_folder(self, folder):
         self.folder, self.dropped = folder, None
+        self.thumbs = []  # nothing is chosen in a folder just opened
         if self.monitor:
             self.monitor.cancel()
             self.monitor = None
@@ -300,6 +301,7 @@ class Window(Adw.ApplicationWindow):
         self.folder, self.dropped = photos[0].parent, sorted(photos, key=natural_key)
         self.stack.set_visible_child_name("photos")
         self.reload()
+        self.set_many(self.thumbs, True)  # picked by hand already
 
     def on_folder_changed(self, _monitor, file, *_):
         name = file.get_basename() or ""
@@ -344,14 +346,14 @@ class Window(Adw.ApplicationWindow):
         self.generation += 1
         index = self.series_menu.get_selected()
         photos = self.series[index][1] if index < len(self.series) else []
-        # A photo left out by hand stays out when new ones arrive.
-        left_out = {t.path for t in self.thumbs if not t.button.get_active()}
+        # Chosen photos stay chosen when new ones arrive.
+        chosen = set(self.chosen())
         self.flow.remove_all()
         self.thumbs = [Thumb(p, self.update_button, self.on_click, self.on_shift_click) for p in photos]
         for thumb in self.thumbs:
             self.flow.append(thumb)
             self.pool.submit(self._load_thumb, thumb, self.generation)
-        self.set_many([t for t in self.thumbs if t.path in left_out], False)
+        self.set_many([t for t in self.thumbs if t.path in chosen], True)
         if photos:
             self.photo_area.set_visible_child_name("grid")
         else:
@@ -405,11 +407,8 @@ class Window(Adw.ApplicationWindow):
         n = len(self.chosen())
         self.start_button.set_label(f"Složit {photos_text(n)}" if n > 1 else "Složit")
         self.start_button.set_sensitive(n > 1)
-        if n > 1:
-            self.hint.set_label("Kliknutím na fotku ji vynecháte. Další kliknutí se Shiftem "
-                                "udělá totéž se všemi fotkami mezi nimi.")
-        else:
-            self.hint.set_label("Ke složení jsou potřeba aspoň dvě fotky." if self.thumbs else "")
+        self.hint.set_label("Kliknutím fotku přidáte nebo vynecháte. Další kliknutí se Shiftem "
+                            "udělá totéž se všemi fotkami mezi nimi." if self.thumbs else "")
 
     # Stacking
 
@@ -542,7 +541,7 @@ class Window(Adw.ApplicationWindow):
 
 CSS = """
 .thumb { padding: 0; border-radius: 6px; }
-.thumb:not(:checked) { opacity: 0.3; }
+.thumb:not(:checked) { opacity: 0.6; }
 .thumb-check { background: @accent_bg_color; color: @accent_fg_color; border-radius: 99px; padding: 3px; }
 button.big { font-size: 1.3em; padding: 12px 48px; }
 progressbar text { font-size: 1.2em; }
