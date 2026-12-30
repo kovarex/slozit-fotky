@@ -126,9 +126,9 @@ def photos_range(photos):
 
 def result_path(folder, note=""):
     base = RESULT_PREFIX + time.strftime("%Y-%m-%d %H-%M-%S") + note
-    path, n = folder / f"{base}.jpg", 2
+    path, n = folder / f"{base}.tif", 2
     while path.exists():
-        path, n = folder / f"{base} ({n}).jpg", n + 1
+        path, n = folder / f"{base} ({n}).tif", n + 1
     return path
 
 
@@ -576,10 +576,10 @@ class Window(Adw.ApplicationWindow):
             return ("Fotky nemají stejnou velikost.",
                     "Skládat jde jen fotky z jedné série, stejně velké a stejně otočené.")
         self.cancelled = False
-        self.temp = self.folder / f"{TEMP_PREFIX}{os.getpid()}.jpg"
+        self.temp = self.folder / f"{TEMP_PREFIX}{os.getpid()}.tif"
         try:
             self.process = Gio.Subprocess.new(
-                [str(ENGINE), f"--output={self.temp}", "--jpgquality=97", "--threads=16", "--no-opencl",
+                [str(ENGINE), f"--output={self.temp}", "--threads=16", "--no-opencl",
                  *map(str, photos)],
                 Gio.SubprocessFlags.STDOUT_PIPE | Gio.SubprocessFlags.STDERR_MERGE)
         except GLib.Error as e:

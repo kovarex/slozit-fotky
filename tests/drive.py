@@ -253,6 +253,10 @@ def job(a):
     yield from until(lambda: page() != "progress", 300)
     print(f"stacked {total - 1} photos in {time.monotonic() - t:.0f} s", flush=True)
     check("one result, next to the photos", page() == "result" and len(results()) == 1 and clean())
+    size = lambda p: app.GdkPixbuf.Pixbuf.get_file_info(str(p))[1:]
+    small, full = size(results()[0]), size(one)
+    check("it is a TIFF in the resolution of the photos",
+          results()[0].suffix == ".tif" and small[0] > 0.9 * full[0] and small[1] > 0.9 * full[1])
     shot("3-result")
 
     w.back_to_photos()

@@ -27,6 +27,7 @@ cd focus-stack
 git checkout -qf $FOCUS_STACK_COMMIT
 git clean -qfdx
 git apply "$here/engine-exit-on-failure.patch"
+git apply "$here/engine-local-alignment.patch"
 make clean
 i=$work/ocvi
 PKG_CONFIG_PATH= make -j"$(nproc)" build/focus-stack \
