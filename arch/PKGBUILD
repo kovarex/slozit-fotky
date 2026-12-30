@@ -1,7 +1,7 @@
 # Build and install: cd arch && makepkg -si
 # From a local checkout instead of GitHub: SLOZIT_SRC="git+file://$PWD/.." makepkg -si
 pkgname=slozit-fotky
-pkgver=1.0
+pkgver=1.0.r3.g1521eab
 pkgrel=1
 pkgdesc="Simple window that merges a focus stack into one sharp photo (focus-stack inside, Czech UI)"
 arch=(x86_64)

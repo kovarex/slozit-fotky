@@ -1,13 +1,67 @@
 # Složit fotky
 
-A simple window that merges a focus stack into one sharp photo: pick a folder
-(or drop photos), press **Složit**, the result appears next to the originals as
-`Složeno <date>.jpg`. A wrapper around [focus-stack](https://github.com/PetteriAimonen/focus-stack).
+A simple window that merges a focus stack (photos of the same subject focused at
+different depths) into one sharp photo. Made as a free replacement for Helicon Focus
+for someone who only wants the result, without settings or the command line.
+The window is in Czech.
 
-- `install.sh` installs for the current user (builds the engine first if needed).
-- `build-engine.sh` builds focus-stack with static OpenCV, so system updates can't break it.
-- `tests/run.sh FOLDER` drives the real window in an invisible session, on a copy of the folder.
+![Složit fotky](docs/screenshot.jpg)
 
-A folder is split into series wherever nothing was shot for 2 minutes; the newest is preselected.
-Alignment is always on: without it the result doubles. The GPU (OpenCL) is off: on a Ryzen with
-32 threads it saved no time (120 photos of 12 Mpx take about 30 s either way).
+1. It opens `~/Pictures/Capture` (where [Entangle](https://github.com/kovarex/entangle)
+   saves tethered shots), or the folder used last. **Vybrat složku…** picks another
+   one; photos or a folder can also be dropped on the window.
+2. A folder is split into series wherever nothing was shot for 2 minutes, and the
+   newest series is preselected. A click on a photo leaves it out. New photos from
+   the camera appear by themselves.
+3. **Složit** merges them. The result is saved next to the photos as
+   `Složeno <date> <time>.jpg` and shown; the originals are never changed.
+
+It reads JPG, PNG and TIFF (not RAW). When a photo doesn't match the others (wrong
+series, camera moved), it says which two photos couldn't be aligned.
+
+The work is done by [focus-stack](https://github.com/PetteriAimonen/focus-stack) by
+Petteri Aimonen. 120 photos of 12 Mpx take about 30 seconds on a 16-core Ryzen.
+Images are always aligned (without it the result doubles when anything moves);
+GPU acceleration is off, since it saved no time there.
+
+## Install
+
+### Arch Linux / Omarchy
+
+```bash
+git clone https://github.com/kovarex/slozit-fotky.git
+cd slozit-fotky/arch
+makepkg -si
+```
+
+Then start **Složit fotky** from the app launcher (Super + Space on Omarchy) or run
+`slozit-fotky`. The first build takes a few minutes, as it compiles part of OpenCV.
+
+### Other Linux distributions
+
+Install Python 3 with PyGObject, GTK 4 and libadwaita, plus git, cmake, nasm and a
+C++ compiler for the build. Then:
+
+```bash
+git clone https://github.com/kovarex/slozit-fotky.git
+cd slozit-fotky
+./install.sh
+```
+
+This installs into `~/.local` for the current user only, no root needed.
+
+## How it's built
+
+- `slozit-fotky.py` is the whole window (Python, GTK 4, libadwaita).
+- `build-engine.sh` builds focus-stack with a minimal OpenCV linked in statically,
+  so the engine needs nothing but libc and system updates of OpenCV can't break it.
+  It applies `engine-exit-on-failure.patch`, which makes focus-stack exit with an
+  error instead of crashing when one image can't be aligned.
+- `tests/run.sh FOLDER` drives the real window in an invisible sway session, on a
+  copy of the folder (needs sway, grim and a stack of at least ~50 photos, so that a
+  job runs long enough to be cancelled).
+
+## License
+
+MIT, see `LICENSE`. focus-stack is MIT and OpenCV Apache-2.0; the package installs
+their licenses too.
