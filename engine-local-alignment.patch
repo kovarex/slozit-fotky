@@ -1,0 +1,538 @@
+diff --git i/Makefile w/Makefile
+index 0863e0f..f22c290 100644
+--- i/Makefile
++++ w/Makefile
+@@ -21,7 +21,7 @@ CXXFLAGS += -DGIT_VERSION=\"$(shell git describe --always --dirty 2>/dev/null)\"
+ 
+ # List of source code files
+ CXXSRCS += focusstack.cc worker.cc options.cc logger.cc
+-CXXSRCS += radialfilter.cc histogrampercentile.cc
++CXXSRCS += radialfilter.cc histogrampercentile.cc local_alignment.cc
+ CXXSRCS += task_3dpreview.cc
+ CXXSRCS += task_align.cc task_background_removal.cc task_denoise.cc
+ CXXSRCS += task_depthmap.cc task_depthmap_inpaint.cc task_focusmeasure.cc
+diff --git i/src/local_alignment.cc w/src/local_alignment.cc
+new file mode 100644
+index 0000000..b46584e
+--- /dev/null
++++ w/src/local_alignment.cc
+@@ -0,0 +1,337 @@
++#include "local_alignment.hh"
++#include <opencv2/imgproc.hpp>
++#include <algorithm>
++#include <cmath>
++#include <vector>
++
++using namespace focusstack;
++
++// Distances are in pixels of the pictures as reduced for the search.
++static const int GRID = 48;             // Distance between the parts
++static const int RADIUS = 48;           // Size of a part, from its centre
++static const int SAMPLING = 2;          // Every second pixel is enough, the pictures are smooth
++static const double PRECISION = 0.05;   // Error of the position of a part with a lot of detail
++static const double NOISE = 1.0;        // Brightness differences up to this are not a detail
++static const double TOGETHER = 0.3;     // Parts that differ less than this move together
++static const double STIFFNESS = 0.5;    // How strongly a part is held by the parts next to it
++static const double BREAK = 0.3;        // It gets loose when they move this much differently
++static const double RETURN = 0.0005;    // How strongly it is held by the common motion
++
++namespace {
++
++// One part of the picture and its movement
++struct Part
++{
++  cv::Point2d from, to;
++  cv::Matx22d trust;  // From 0 = unknown to 1 = exact. Along a straight edge the movement can't be seen.
++  double weight;      // Trust in the worst direction
++};
++
++// Position between two grid points
++struct Between
++{
++  int first;
++  float part;
++
++  Between(double pixel, int pixels, int points)
++  {
++    const double position = std::min(std::max((pixel + 0.5) * points / pixels - 0.5, 0.0), points - 1.0);
++    first = std::min((int)position, points - 2);
++    part = position - first;
++  }
++};
++
++}
++
++static cv::Point2d operator*(const cv::Matx33d &m, const cv::Point2d &p)
++{
++  return cv::Point2d(m(0, 0) * p.x + m(0, 1) * p.y + m(0, 2), m(1, 0) * p.x + m(1, 1) * p.y + m(1, 2));
++}
++
++// Follow one part from ref to src with the Lucas-Kanade method, starting at part.to.
++// Brightness and contrast are allowed to differ, because refocusing changes both.
++static void follow(const cv::Mat_<cv::Vec3f> &ref, const cv::Mat_<float> &src, cv::Rect valid, Part &part)
++{
++  const cv::Point2d start = part.to - part.from;
++  const cv::Point centre(cvRound(part.from.x), cvRound(part.from.y));
++  cv::Point2d shift = start;
++
++  part.trust = cv::Matx22d::zeros();
++  part.weight = 0.0;
++
++  float window[2 * RADIUS + 1];
++  for (int i = -RADIUS; i <= RADIUS; i++)
++    window[i + RADIUS] = std::exp(-2.0f * i * i / (RADIUS * RADIUS));
++
++  for (int round = 0; round < 20; round++)
++  {
++    const int sx = cvFloor(shift.x), sy = cvFloor(shift.y);
++    const float fx = shift.x - sx, fy = shift.y - sy;
++    const cv::Rect area = cv::Rect(centre.x - RADIUS, centre.y - RADIUS, 2 * RADIUS + 1, 2 * RADIUS + 1)
++                        & valid & (cv::Rect(valid.x, valid.y, valid.width - 1, valid.height - 1) - cv::Point(sx, sy));
++    if (area.width <= RADIUS || area.height <= RADIUS) return;
++
++    // Weighted sums of all products of: 1, brightness in ref and src, gradient in ref
++    double sum[5][5] = {};
++    for (int y = area.y; y < area.y + area.height; y += SAMPLING)
++    {
++      const cv::Vec3f *r = ref[y];
++      const float *s0 = src[y + sy] + sx, *s1 = src[y + sy + 1] + sx;
++      for (int x = area.x; x < area.x + area.width; x += SAMPLING)
++      {
++        const double w = window[y - centre.y + RADIUS] * window[x - centre.x + RADIUS];
++        const float s = (s0[x] * (1 - fx) + s0[x + 1] * fx) * (1 - fy) + (s1[x] * (1 - fx) + s1[x + 1] * fx) * fy;
++        const double v[5] = {1.0, r[x][0], s, r[x][1], r[x][2]};
++        for (int i = 0; i < 5; i++)
++          for (int j = 0; j <= i; j++)
++            sum[i][j] += w * v[i] * v[j];
++      }
++    }
++
++    const double count = sum[0][0];
++    const double pixels = count * SAMPLING * SAMPLING;
++    auto cov = [&](int i, int j) { return (sum[i][j] - sum[i][0] * sum[j][0] / count) / count; };
++    const double rr = cov(1, 1), sr = cov(2, 1), ss = cov(2, 2);
++    const double contrast = std::min(1.5, std::max(0.67, sr / std::max(ss, 1e-6)));
++
++    // The covariance of the found position follows from how much detail there is and from
++    // how much the pictures differ.
++    const cv::Matx22d detail(cov(3, 3) + 1e-3, cov(4, 3), cov(4, 3), cov(4, 4) + 1e-3);
++    const cv::Matx22d inverse = detail.inv();
++    const double difference = rr - 2 * contrast * sr + contrast * contrast * ss;
++    auto trust = [&](double noise) {
++      const cv::Matx22d error = inverse * (30.0 / pixels * noise / (PRECISION * PRECISION)) + cv::Matx22d::eye();
++      part.trust = error.inv();
++      part.weight = 1.0 / std::sqrt(std::max(error(0, 0), error(1, 1)));
++    };
++
++    if (round == 0)
++    {
++      trust(NOISE * NOISE);
++      if (part.weight < 0.05) break; // Nothing to follow here
++    }
++
++    const cv::Vec2d step = inverse * cv::Vec2d(cov(3, 1) - contrast * cov(3, 2), cov(4, 1) - contrast * cov(4, 2));
++    const double length = cv::norm(step);
++    shift += cv::Point2d(step) * std::min(1.0, 4.0 / std::max(length, 1e-9));
++    if (cv::norm(shift - start) > RADIUS * 0.7) break;
++
++    if (length < 0.01)
++    {
++      if (sr < 0.8 * std::sqrt(rr * ss)) break; // Something else than what we were looking for
++      trust(std::max(difference, NOISE * NOISE));
++      part.to = part.from + shift;
++      return;
++    }
++  }
++
++  part.trust = cv::Matx22d::zeros();
++  part.weight = 0.0;
++}
++
++// The motion that most parts have in common. Only a change of size, rotation and shift are
++// possible: unlike a general affine transformation this can't skew the picture.
++static cv::Matx33d common_motion(const std::vector<Part> &parts, const cv::Matx33d &guess, double min_distance)
++{
++  std::vector<const Part*> good;
++  for (const Part &part : parts)
++    if (part.weight > 0.15) good.push_back(&part);
++
++  auto distance = [](const cv::Matx33d &m, const Part *part) { return cv::norm(m * part->from - part->to) / TOGETHER; };
++
++  // Try pairs of parts and keep the motion that the most others agree with
++  cv::Matx33d best = guess;
++  double best_score = 0.0;
++  cv::RNG rng(1);
++  for (int i = 0; i < 800 && good.size() >= 6; i++)
++  {
++    const Part *a = good[rng.uniform(0, (int)good.size())], *b = good[rng.uniform(0, (int)good.size())];
++    const cv::Point2d u = b->from - a->from, v = b->to - a->to;
++    const double uu = u.dot(u);
++    if (uu < min_distance * min_distance) continue;
++
++    const double c = u.dot(v) / uu, s = u.cross(v) / uu;
++    if (std::abs(c - 1) > 0.1 || std::abs(s) > 0.1) continue;
++    const cv::Matx33d m(c, -s, a->to.x - c * a->from.x + s * a->from.y,
++                        s,  c, a->to.y - s * a->from.x - c * a->from.y,
++                        0,  0, 1);
++
++    double score = 0.0;
++    for (const Part *part : good)
++    {
++      const double d = distance(m, part);
++      if (d < 1) score += part->weight * (1 - d * d);
++    }
++    if (score > best_score)
++    {
++      best_score = score;
++      best = m;
++    }
++  }
++
++  // Then fit it to all that agree
++  for (int i = 0; i < 15 && best_score > 0; i++)
++  {
++    cv::Matx44d left = cv::Matx44d::eye() * 1e-9;
++    cv::Vec4d right(0, 0, 0, 0);
++    for (const Part *part : good)
++    {
++      const double d = distance(best, part);
++      if (d >= 1) continue;
++      const cv::Matx<double, 2, 4> row(part->from.x, -part->from.y, 1, 0,
++                                       part->from.y,  part->from.x, 0, 1);
++      const cv::Matx<double, 4, 2> weighted = row.t() * part->trust * ((1 - d * d) * (1 - d * d));
++      left += weighted * row;
++      right += weighted * cv::Vec2d(part->to.x, part->to.y);
++    }
++    const cv::Vec4d s = left.solve(right, cv::DECOMP_LU);
++    best = cv::Matx33d(s[0], -s[1], s[2], s[1], s[0], s[3], 0, 0, 1);
++  }
++
++  return best;
++}
++
++LocalAlignment::LocalAlignment(cv::Size size): m_size(size), m_whole(cv::Matx33d::eye()), m_local(2, 2, cv::Vec2f(0, 0))
++{
++}
++
++// The grid points are in the middle of equal rectangles that cover the picture.
++cv::Point2d LocalAlignment::grid_point(int x, int y) const
++{
++  return cv::Point2d((x + 0.5) * m_size.width / m_local.cols - 0.5, (y + 0.5) * m_size.height / m_local.rows - 0.5);
++}
++
++cv::Point2d LocalAlignment::transform(cv::Point2d point) const
++{
++  const Between x(point.x, m_size.width, m_local.cols), y(point.y, m_size.height, m_local.rows);
++  const cv::Vec2f *upper = m_local[y.first] + x.first, *lower = m_local[y.first + 1] + x.first;
++  const cv::Vec2f local = (upper[0] * (1 - x.part) + upper[1] * x.part) * (1 - y.part)
++                        + (lower[0] * (1 - x.part) + lower[1] * x.part) * y.part;
++  return m_whole * point + cv::Point2d(local[0], local[1]);
++}
++
++void LocalAlignment::match(const cv::Mat &ref, const cv::Mat &src, cv::Rect valid, const cv::Matx33d &guess, int max_resolution)
++{
++  m_size = ref.size();
++
++  // Reduce the pictures. Positions are found much more precisely than to a pixel, so nothing is lost.
++  const double scale = std::min(1.0, max_resolution / (double)std::max(ref.cols, ref.rows));
++  const cv::Matx33d reduce(scale, 0, 0.5 * scale - 0.5, 0, scale, 0.5 * scale - 0.5, 0, 0, 1);
++  auto prepare = [&](const cv::Mat &img) {
++    cv::Mat small;
++    cv::resize(img, small, cv::Size(), scale, scale, cv::INTER_AREA);
++    small.convertTo(small, CV_32F);
++    cv::GaussianBlur(small, small, cv::Size(), 1.5);
++
++    // Sharp details must win over blurred shapes next to them. Those can belong to something that
++    // moves differently, and only what is sharp gets to the result.
++    cv::Mat blurred;
++    cv::GaussianBlur(small, blurred, cv::Size(), 8);
++    small = small * 4 - blurred * 3;
++    return small;
++  };
++  const cv::Mat small_ref = prepare(ref), small_src = prepare(src);
++  cv::Mat dx, dy;
++  cv::Sobel(small_ref, dx, CV_32F, 1, 0, 3, 1 / 8.0);
++  cv::Sobel(small_ref, dy, CV_32F, 0, 1, 3, 1 / 8.0);
++  cv::Mat_<cv::Vec3f> ref_and_gradient;
++  cv::merge(std::vector<cv::Mat>{small_ref, dx, dy}, ref_and_gradient);
++  const cv::Rect small_valid = cv::Rect(cv::Point(cvCeil(valid.x * scale), cvCeil(valid.y * scale)),
++                                        cv::Point(cvFloor(valid.br().x * scale), cvFloor(valid.br().y * scale)))
++                             & cv::Rect(cv::Point(0, 0), small_ref.size());
++
++  // Follow the parts
++  m_local.create(std::max(2, cvRound(small_ref.rows / (double)GRID)), std::max(2, cvRound(small_ref.cols / (double)GRID)));
++  const cv::Matx33d small_guess = reduce * guess * reduce.inv();
++  std::vector<Part> parts(m_local.total());
++  for (int i = 0; i < (int)parts.size(); i++)
++  {
++    parts[i].from = reduce * grid_point(i % m_local.cols, i / m_local.cols);
++    parts[i].to = small_guess * parts[i].from;
++    follow(ref_and_gradient, small_src, small_valid, parts[i]);
++  }
++
++  const cv::Matx33d small_whole = common_motion(parts, small_guess, std::max(small_ref.cols, small_ref.rows) / 8.0);
++  m_whole = reduce.inv() * small_whole * reduce;
++
++  // What is left is the own movement of the parts. Neighbours hold together: the glints on a shiny
++  // surface seem to move on their own when refocusing, each in another direction, and must not
++  // bend the picture. A bigger difference means different objects and is let through.
++  std::vector<cv::Vec2d> own(parts.size(), cv::Vec2d(0, 0));
++  for (int round = 0; round < 400; round++)
++  {
++    for (int i = 0; i < (int)parts.size(); i++)
++    {
++      const int x = i % m_local.cols, y = i / m_local.cols;
++      const cv::Point2d moved = parts[i].to - small_whole * parts[i].from;
++      cv::Matx22d left = parts[i].trust + cv::Matx22d::eye() * RETURN;
++      cv::Vec2d right = parts[i].trust * cv::Vec2d(moved.x, moved.y);
++      auto hold = [&](int neighbour) {
++        const double difference = cv::norm(own[neighbour] - own[i]) / BREAK;
++        const double strength = 0.01 * STIFFNESS + STIFFNESS / std::pow(1 + difference * difference, 2);
++        left += cv::Matx22d::eye() * strength;
++        right += own[neighbour] * strength;
++      };
++      if (x > 0) hold(i - 1);
++      if (y > 0) hold(i - m_local.cols);
++      if (x + 1 < m_local.cols) hold(i + 1);
++      if (y + 1 < m_local.rows) hold(i + m_local.cols);
++      own[i] += (left.inv() * right - own[i]) * 1.6;
++    }
++  }
++  for (int i = 0; i < (int)parts.size(); i++) m_local(i / m_local.cols, i % m_local.cols) = own[i] * (1 / scale);
++}
++
++void LocalAlignment::stack(const LocalAlignment &ref)
++{
++  const cv::Matx33d whole = m_whole * ref.m_whole;
++  cv::Mat_<cv::Vec2f> local(m_local.size());
++  for (int y = 0; y < local.rows; y++)
++  {
++    for (int x = 0; x < local.cols; x++)
++    {
++      const cv::Point2d point = grid_point(x, y);
++      const cv::Point2d own = transform(ref.transform(point)) - whole * point;
++      local(y, x) = cv::Vec2f(own.x, own.y);
++    }
++  }
++  m_whole = whole;
++  m_local = local;
++}
++
++void LocalAlignment::apply(const cv::Mat &src, cv::Rect valid, cv::Mat &dst, cv::Mat &missing) const
++{
++  dst.create(src.size(), src.type());
++  missing.create(src.size(), CV_8U);
++
++  std::vector<Between> columns;
++  for (int x = 0; x < src.cols; x++) columns.emplace_back(x, m_size.width, m_local.cols);
++
++  // In strips, because the map of the whole picture would be bigger than the picture
++  const int height = 64;
++  cv::Mat_<cv::Vec2f> map(height, src.cols), local(1, m_local.cols);
++  for (int top = 0; top < src.rows; top += height)
++  {
++    const cv::Range rows(top, std::min(top + height, src.rows));
++    for (int y = rows.start; y < rows.end; y++)
++    {
++      const Between row(y, m_size.height, m_local.rows);
++      for (int x = 0; x < m_local.cols; x++)
++        local(x) = m_local(row.first, x) * (1 - row.part) + m_local(row.first + 1, x) * row.part;
++
++      cv::Vec2f *position = map[y - top];
++      uint8_t *mask = missing.ptr<uint8_t>(y);
++      for (int x = 0; x < src.cols; x++)
++      {
++        const Between &column = columns[x];
++        const cv::Vec2f &left = local(column.first), &right = local(column.first + 1);
++        const float px = m_whole(0, 0) * x + m_whole(0, 1) * y + m_whole(0, 2) + left[0] + (right[0] - left[0]) * column.part;
++        const float py = m_whole(1, 0) * x + m_whole(1, 1) * y + m_whole(1, 2) + left[1] + (right[1] - left[1]) * column.part;
++        const bool inside = px >= valid.x && px <= valid.br().x - 1 && py >= valid.y && py <= valid.br().y - 1;
++        position[x] = cv::Vec2f(px, py);
++        mask[x] = inside ? 0 : 255;
++      }
++    }
++    cv::remap(src, dst.rowRange(rows), map.rowRange(0, rows.size()), cv::noArray(), cv::INTER_CUBIC, cv::BORDER_REFLECT);
++  }
++}
+diff --git i/src/local_alignment.hh w/src/local_alignment.hh
+new file mode 100644
+index 0000000..170c09b
+--- /dev/null
++++ w/src/local_alignment.hh
+@@ -0,0 +1,42 @@
++// Finds how a picture is moved against its neighbour in the stack, part by part.
++//
++// Refocusing only makes the whole picture slightly bigger or smaller, so most of it has one
++// common motion. Some parts can still move on their own: what is closer to the lens shifts
++// differently from what is further away, and a loose object can slide during the shooting.
++// One transformation fitted to the whole picture gets dragged along and smears all the rest.
++
++#pragma once
++#include <opencv2/core.hpp>
++
++namespace focusstack {
++
++class LocalAlignment
++{
++public:
++  // To begin with, everything stays where it is.
++  explicit LocalAlignment(cv::Size size = cv::Size(1, 1));
++
++  // Find where the parts of ref are in src. Both are grayscale and real only inside valid.
++  // guess is a rough transformation from ref to src.
++  void match(const cv::Mat &ref, const cv::Mat &src, cv::Rect valid, const cv::Matx33d &guess, int max_resolution);
++
++  // ref itself is aligned to another picture. Continue to that one.
++  void stack(const LocalAlignment &ref);
++
++  // Common motion of the picture, from the reference to this one.
++  const cv::Matx33d &whole() const { return m_whole; }
++
++  // Move everything in src to its place in the reference picture. The mask missing marks what
++  // src can't show there.
++  void apply(const cv::Mat &src, cv::Rect valid, cv::Mat &dst, cv::Mat &missing) const;
++
++private:
++  cv::Point2d grid_point(int x, int y) const;
++  cv::Point2d transform(cv::Point2d point) const;
++
++  cv::Size m_size;
++  cv::Matx33d m_whole;
++  cv::Mat_<cv::Vec2f> m_local; // What to add to the common motion, on a grid over the picture
++};
++
++}
+diff --git i/src/task_align.cc w/src/task_align.cc
+index 4626572..3e78212 100644
+--- i/src/task_align.cc
++++ w/src/task_align.cc
+@@ -36,6 +36,8 @@ Task_Align::Task_Align(std::shared_ptr<ImgTask> refgray, std::shared_ptr<ImgTask
+   m_depends_on.push_back(srccolor);
+   if (initial_guess) m_depends_on.push_back(initial_guess);
+ 
++  m_alignment = LocalAlignment();
++
+   // Create initial guess for the transformation
+   m_transformation.create(2, 3, CV_32F);
+   m_transformation = 0;
+@@ -96,13 +98,13 @@ void Task_Align::task()
+       if (m_flags & FocusStack::ALIGN_FULL_RESOLUTION)
+       {
+         int res = std::max(m_srccolor->img().cols, m_srccolor->img().rows);
+-        match_transform(res, false);
++        match_local(res);
+       }
+       else
+       {
+         // By default limit image resolution used in alignment to 2k.
+         // Because this uses subpixel positioning, higher resolution provides little benefit.
+-        match_transform(2048, false);
++        match_local(2048);
+       }
+     }
+ 
+@@ -113,10 +115,8 @@ void Task_Align::task()
+       // At this point we need to know the stacked transform to apply it to the final image.
+       // Not putting this in m_depends_on gives better parallelism in the alignment phase.
+       m_stacked_transform->wait();
+-      cv::Mat tmp = m_stacked_transform->m_transformation.clone();
+-      tmp.resize(3, 0.0f);
+-      tmp.at<float>(2, 2) = 1.0f;
+-      m_transformation(cv::Rect(0, 0, 3, 2)) *= tmp;
++      m_alignment.stack(m_stacked_transform->m_alignment);
++      cv::Mat(m_alignment.whole().inv())(cv::Rect(0, 0, 3, 2)).convertTo(m_transformation, CV_32F);
+ 
+       // For contrast the stacking is not exact as x^3 and y^3 terms are not modelled,
+       // but close enough.
+@@ -147,7 +147,8 @@ void Task_Align::task()
+                   m_transformation.at<float>(1, 0), m_transformation.at<float>(1, 1), m_transformation.at<float>(1, 2));
+     }
+ 
+-    apply_transform(m_srccolor->img(), m_result, false);
++    cv::Mat missing;
++    m_alignment.apply(m_srccolor->img(), m_roi, m_result, missing);
+ 
+     if (!(m_flags & FocusStack::ALIGN_NO_CONTRAST) || !(m_flags & FocusStack::ALIGN_NO_WHITEBALANCE))
+     {
+@@ -168,6 +169,13 @@ void Task_Align::task()
+ 
+       apply_contrast_whitebalance(m_result);
+     }
++
++    // What this image can't show is taken from its neighbour, which is closer to the reference.
++    std::shared_ptr<Task_Align> neighbour = m_stacked_transform ? m_stacked_transform : m_initial_guess;
++    if (neighbour)
++    {
++      neighbour->img().copyTo(m_result, missing);
++    }
+   }
+ 
+   compute_valid_area();
+@@ -268,9 +276,16 @@ void Task_Align::match_transform(int max_resolution, bool rough)
+ 
+   if (rough)
+   {
++    double correlation =
+     cv::findTransformECC(src, ref, m_transformation, cv::MOTION_AFFINE,
+                         cv::TermCriteria(cv::TermCriteria::COUNT + cv::TermCriteria::EPS, 25, 0.01),
+                         mask, 1);
++
++    // Neighbours in a stack are nearly the same at this size, usually over 0.99.
++    if (correlation < 0.95)
++    {
++      throw std::runtime_error("Images do not match, correlation is only " + std::to_string(correlation));
++    }
+   }
+   else
+   {
+@@ -284,6 +299,15 @@ void Task_Align::match_transform(int max_resolution, bool rough)
+   m_transformation.at<float>(1, 2) /= scale_ratio;
+ }
+ 
++// Refine the transformation and find the parts of the image that move on their own.
++void Task_Align::match_local(int max_resolution)
++{
++  cv::Matx33d guess = cv::Matx33d::eye();
++  cv::Mat(m_transformation).convertTo(cv::Mat(guess, false)(cv::Rect(0, 0, 3, 2)), CV_64F);
++  m_alignment.match(m_refgray->img(), m_srcgray->img(), m_roi, guess.inv(), max_resolution);
++  cv::Mat(m_alignment.whole().inv())(cv::Rect(0, 0, 3, 2)).convertTo(m_transformation, CV_32F);
++}
++
+ void Task_Align::match_whitebalance()
+ {
+   cv::Mat ref, src;
+diff --git i/src/task_align.hh w/src/task_align.hh
+index 0e64e35..d403513 100644
+--- i/src/task_align.hh
++++ w/src/task_align.hh
+@@ -1,5 +1,5 @@
+ // Aligns one image against a reference image.
+-// Uses OpenCV findTransformECC() as the algorithm.
++// Uses OpenCV findTransformECC() for the first estimate and LocalAlignment for the final one.
+ //
+ // Alignment is calculated on grayscale image, but final transformation is applied to the color image.
+ 
+@@ -7,6 +7,7 @@
+ #include "worker.hh"
+ #include "task_loadimg.hh"
+ #include "focusstack.hh"
++#include "local_alignment.hh"
+ 
+ namespace focusstack {
+ 
+@@ -32,6 +33,7 @@ private:
+   void match_contrast();
+   void match_transform(int max_resolution, bool rough);
+   void match_whitebalance();
++  void match_local(int max_resolution);
+ 
+   void apply_contrast_whitebalance(cv::Mat &img);
+   void apply_transform(const cv::Mat &src, cv::Mat &dst, bool inverse);
+@@ -48,6 +50,7 @@ private:
+   FocusStack::align_flags_t m_flags;
+   cv::Rect m_roi;
+   cv::Mat m_transformation;
++  LocalAlignment m_alignment;
+   cv::Mat m_contrast;
+   cv::Mat m_whitebalance;
+ };

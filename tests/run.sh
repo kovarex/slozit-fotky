@@ -1,5 +1,5 @@
 #!/bin/bash
-# Usage: tests/run.sh PHOTO_FOLDER [clicks|job]; both parts without the second one. Works on a copy, in an invisible sway session.
+# Usage: tests/run.sh PHOTO_FOLDER [series|clicks|job|batch]; all parts without the second one. Works on a copy, in an invisible sway session.
 # D-Bus starts inside sway and can't start any services: portal helpers would crash
 # when the session ends, and the desktop would report it.
 set -euo pipefail

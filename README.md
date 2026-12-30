@@ -10,12 +10,17 @@ The window is in Czech.
 1. It opens `~/Pictures/Capture` (where [Entangle](https://github.com/kovarex/entangle)
    saves tethered shots), or the folder used last. **Vybrat složku…** picks another
    one; photos or a folder can also be dropped on the window.
-2. A folder is split into series wherever nothing was shot for 2 minutes, and the
-   newest series is preselected. No photos are chosen at first; a click adds
+2. A folder is split into series by comparing the photos: a new series starts where
+   the picture changes (another subject, or the subject or camera moved). The newest
+   series is shown first. No photos are chosen at first; a click adds
    a photo, another click leaves it out. Shift+click does the same to everything between the last clicked
    photo and this one. New photos from the camera appear by themselves.
 3. **Složit** merges them. The result is saved next to the photos as
-   `Složeno <date> <time>.jpg` and shown; the originals are never changed.
+   `Složeno <date> <time>.tif` (lossless, as many pixels as the photos minus a thin cropped
+   edge) and shown; the originals are never changed.
+   **Složit všechny série** goes through the whole folder and makes one photo from each
+   series, named after its first and last photo. A series that fails is skipped and
+   listed at the end.
 
 It reads JPG, PNG and TIFF (not RAW). When a photo doesn't match the others (wrong
 series, camera moved), it says which two photos couldn't be aligned.
@@ -57,7 +62,11 @@ This installs into `~/.local` for the current user only, no root needed.
 - `build-engine.sh` builds focus-stack with a minimal OpenCV linked in statically,
   so the engine needs nothing but libc and system updates of OpenCV can't break it.
   It applies `engine-exit-on-failure.patch`, which makes focus-stack exit with an
-  error instead of crashing when one image can't be aligned.
+  error instead of crashing when one image can't be aligned, and
+  `engine-local-alignment.patch`, which aligns the photos part by part. The original
+  fits one transformation to the whole picture, so a label that slid during the shooting
+  dragged it along and smeared everything else.
+- `tests/alignment.py` checks that on photos it makes itself (needs ImageMagick).
 - `tests/run.sh FOLDER` drives the real window in an invisible sway session, on a
   copy of the folder (needs sway, grim, wtype and a stack of at least ~50 photos, so that a
   job runs long enough to be cancelled).
