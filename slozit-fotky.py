@@ -4,6 +4,8 @@
 Pick a folder (or drop photos), press one button, get one sharp picture.
 Originals are only ever read; the result is a new file next to them.
 """
+import math
+import operator
 import os
 import re
 import signal
@@ -27,7 +29,9 @@ EXTENSIONS = {".jpg", ".jpeg", ".png", ".tif", ".tiff"}
 RAW_EXTENSIONS = {".cr2", ".cr3", ".nef", ".arw", ".dng"}
 RESULT_PREFIX = "Složeno "
 TEMP_PREFIX = ".slozit-fotky-"
-SERIES_GAP = 120  # seconds without a photo that separate two series
+# How much two photos in a row may differ (0 same, 1 unrelated) within a series.
+# In real stacks it stays under 0.002, and moving the subject gives over 0.2.
+SERIES_DIFFERENCE = 0.02
 THUMB = 120
 # focus-stack announces about this many steps per photo. Its own total only
 # grows to the final number as the photos load, so the bar would jump back.
@@ -59,18 +63,49 @@ def taken_at(path):
     return mtime, mtime
 
 
-def split_series(photos):
-    """Photos in name order, cut wherever nothing was shot for a while."""
+class Look:
+    """What a photo looks like: a thumbnail, and a tiny version to compare."""
+
+    def __init__(self, path):
+        self.texture = self.tiny = None
+        try:
+            pixbuf = GdkPixbuf.Pixbuf.new_from_file_at_scale(str(path), 200, -1, True)
+            pixbuf = pixbuf.apply_embedded_orientation() or pixbuf
+        except GLib.Error:
+            return  # broken, or not completely saved yet
+        self.texture = Gdk.Texture.new_for_pixbuf(pixbuf)
+        self.shape = pixbuf.get_width(), pixbuf.get_height()
+        # So small that the changing focus hardly shows. Brightness and contrast
+        # are evened out.
+        tiny = pixbuf.scale_simple(24, 16, GdkPixbuf.InterpType.BILINEAR)
+        data, row, step = tiny.get_pixels(), tiny.get_rowstride(), tiny.get_n_channels()
+        green = [data[y * row + x * step + 1] for y in range(16) for x in range(24)]
+        mean = sum(green) / len(green)
+        size = math.sqrt(sum((g - mean) ** 2 for g in green)) or 1
+        self.tiny = [(g - mean) / size for g in green]
+
+    def difference(self, other):
+        if self.shape != other.shape:
+            return 1
+        return 1 - sum(map(operator.mul, self.tiny, other.tiny))
+
+
+def split_series(photos, looks):
+    """Photos in name order, cut wherever the picture changes. The time says little:
+    the camera forgets its clock, and the next subject can follow in seconds."""
     series, last = [], None
     for path in photos:
         try:
             t, mtime = taken_at(path)
         except OSError:
             continue
-        if last is None or abs(t - last) > SERIES_GAP:
+        look = looks.get(path)
+        if look and not look.tiny:
+            look = None  # a broken photo stays with those around it
+        if not series or look and last and look.difference(last) > SERIES_DIFFERENCE:
             series.append(([], t, mtime))
         series[-1][0].append(path)
-        last = t
+        last = look or last
     return series
 
 
@@ -138,11 +173,14 @@ class Window(Adw.ApplicationWindow):
         self.monitor = None
         self.reload_id = 0
         self.generation = 0
+        self.looks = {}  # path: (file time, Look)
+        self.comparing = 0  # number of the latest comparison
+        self.to_compare = 0
         self.process = None
         self.cancelled = False
         self.result = None
         self.failure = None
-        self.pool = ThreadPoolExecutor(max_workers=6)
+        self.pool = ThreadPoolExecutor(max_workers=min(12, os.cpu_count() or 4))
 
         self.stack = Gtk.Stack(transition_type=Gtk.StackTransitionType.CROSSFADE)
         self.stack.add_named(self._photos_page(), "photos")
@@ -329,8 +367,59 @@ class Window(Adw.ApplicationWindow):
         self.has_raw = any(p.suffix.lower() in RAW_EXTENSIONS for p in names)
         self.where.set_label(str(self.folder).replace(str(Path.home()), "~", 1) if self.folder else "")
 
+        self.looks = {p: self.looks[p] for p in photos if p in self.looks}
+        self.comparing += 1
         # Dropped photos were picked by hand, so they are one series.
-        cut = [] if self.dropped else split_series(photos)
+        new = [] if self.dropped else [p for p in photos if not self.known_look(p)]
+        if not new:
+            self.show_photos(photos)
+            return
+        self.to_compare = len(new)
+        if not self.thumbs:
+            self.photo_area.set_visible_child_name("empty")
+            self.empty.set_title("Porovnávám fotky…")
+            self.empty.set_description("Podle obsahu se rozdělí do sérií.")
+            self.series_box.set_visible(False)
+            self.update_button()
+        for p in new:
+            self.pool.submit(self._compare, p, photos, self.comparing)
+
+    def known_look(self, path):
+        """The look of a photo if it was read already and the file is the same."""
+        try:
+            time_read, look = self.looks[path]
+            return look if time_read == path.stat().st_mtime_ns else None
+        except (KeyError, OSError):
+            return None
+
+    def look_at(self, path):
+        look = self.known_look(path)
+        if not look:
+            try:
+                changed = path.stat().st_mtime_ns
+            except OSError:
+                return None
+            look = Look(path)
+            self.looks[path] = changed, look
+        return look
+
+    def _compare(self, path, photos, comparing):
+        if comparing == self.comparing:
+            try:
+                self.look_at(path)
+            finally:
+                GLib.idle_add(self._compared, photos, comparing)
+
+    def _compared(self, photos, comparing):
+        if comparing == self.comparing:
+            self.to_compare -= 1
+            if not self.to_compare and not self.process:
+                self.show_photos(photos)
+        return GLib.SOURCE_REMOVE
+
+    def show_photos(self, photos):
+        looks = {p: self.looks[p][1] for p in photos if p in self.looks}
+        cut = [] if self.dropped else split_series(photos, looks)
         self.series = [(series_label(t, m, len(p)), p) for p, t, m in reversed(cut)]
         if len(self.series) != 1:
             everything = (f"Všechno – {photos_text(len(photos))}", photos)
@@ -369,12 +458,9 @@ class Window(Adw.ApplicationWindow):
     def _load_thumb(self, thumb, generation):
         if generation != self.generation:
             return
-        try:
-            pixbuf = GdkPixbuf.Pixbuf.new_from_file_at_scale(str(thumb.path), 200, -1, True)
-            pixbuf = pixbuf.apply_embedded_orientation() or pixbuf
-        except GLib.Error:
-            return
-        GLib.idle_add(lambda: thumb.picture.set_paintable(Gdk.Texture.new_for_pixbuf(pixbuf)) and False)
+        look = self.look_at(thumb.path)
+        if look and look.texture:
+            GLib.idle_add(lambda: thumb.picture.set_paintable(look.texture) and False)
 
     def on_click(self, thumb):
         self.last_clicked = thumb.path
@@ -519,6 +605,7 @@ class Window(Adw.ApplicationWindow):
             self.process.send_signal(signal.SIGKILL)
             self.temp.unlink(missing_ok=True)
         self.generation += 1  # stops thumbnails still waiting to load
+        self.comparing += 1
         self.pool.shutdown(wait=False, cancel_futures=True)
         return False
 

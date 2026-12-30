@@ -10,8 +10,9 @@ The window is in Czech.
 1. It opens `~/Pictures/Capture` (where [Entangle](https://github.com/kovarex/entangle)
    saves tethered shots), or the folder used last. **Vybrat složku…** picks another
    one; photos or a folder can also be dropped on the window.
-2. A folder is split into series wherever nothing was shot for 2 minutes, and the
-   newest series is preselected. No photos are chosen at first; a click adds
+2. A folder is split into series by comparing the photos: a new series starts where
+   the picture changes (another subject, or the subject or camera moved). The newest
+   series is shown first. No photos are chosen at first; a click adds
    a photo, another click leaves it out. Shift+click does the same to everything between the last clicked
    photo and this one. New photos from the camera appear by themselves.
 3. **Složit** merges them. The result is saved next to the photos as

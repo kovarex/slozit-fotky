@@ -1,5 +1,5 @@
 """Drives the real window through a whole job. Run it inside a (headless)
-Wayland session, see tests/run.sh:  drive.py PHOTO_FOLDER SCREENSHOT_DIR [clicks|job]"""
+Wayland session, see tests/run.sh:  drive.py PHOTO_FOLDER SCREENSHOT_DIR [series|clicks|job]"""
 import importlib.util
 import os
 import shutil
@@ -129,6 +129,36 @@ def clicks(a):
     mouse.close()
 
 
+def series(a):
+    """Splitting the folder into series by what is in the photos."""
+    yield 4000
+    w = a.get_active_window()
+    sizes = lambda: [len(photos) for _, photos in w.series]
+    total = len(w.thumbs)
+    check("photos of one subject are one series", sizes() == [total])
+    # Same time as the rest, different picture
+    source = w.thumbs[-1].path
+    other = [folder / f"zz{i}.jpg" for i in (1, 2, 3)]
+    subprocess.run(["magick", source, "-rotate", "180", other[0]])
+    for p in other[1:]:
+        shutil.copy(other[0], p)
+    for p in other:
+        os.utime(p, (source.stat().st_mtime,) * 2)
+    yield 4000
+    check("a different picture starts a new series", sizes() == [3, total, total + 3])
+    check("the newest series is shown", [t.path for t in w.thumbs] == other)
+    shot("0-series")
+    other[1].write_bytes(b"not a photo")
+    yield 3000
+    check("a broken photo doesn't split a series", sizes() == [3, total, total + 3])
+    os.utime(source, (1, 1))
+    yield 3000
+    check("the time doesn't matter", sizes() == [3, total, total + 3])
+    for p in other:
+        p.unlink()
+    yield 3000
+
+
 def job(a):
     """A whole job, from the photos to the result."""
     yield 4000
@@ -217,7 +247,7 @@ def main():
     a.set_flags(a.get_flags() | app.Gio.ApplicationFlags.NON_UNIQUE)
     a.hold()
     only = sys.argv[3:]
-    steps = (wait for part in (clicks, job) if not only or part.__name__ in only
+    steps = (wait for part in (series, clicks, job) if not only or part.__name__ in only
              for wait in part(a))
 
     def step():
